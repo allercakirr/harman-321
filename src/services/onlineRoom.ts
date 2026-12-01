@@ -10,6 +10,7 @@ export type RoomMessage =
   | { type: 'BUZZ_GRANTED'; side: PlayerSide }
   | { type: 'BUZZ_CANCEL'; side: PlayerSide }
   | { type: 'GUESS_SUBMIT'; side: PlayerSide; guess: string }
+  | { type: 'SPEAK_GUESS'; side: PlayerSide; text: string }
   | { type: 'GUESS_WRONG'; side: PlayerSide; reason: string }
   | { type: 'PASS_ROUND' }
   | { type: 'REFEREE_APPROVE'; side: PlayerSide; playerName: string }

@@ -14,6 +14,7 @@ import {
   Mic,
   Play,
   RotateCcw,
+  Settings,
   ShieldCheck,
   SkipForward,
   Sparkles,
@@ -42,7 +43,7 @@ import {
   validatePlayerAnswer,
 } from './services/footballEngine';
 import { ConnectionState, onlineRoom, RoomMessage } from './services/onlineRoom';
-import { soundEngine } from './services/soundEngine';
+import { soundEngine, SpeakerRole } from './services/soundEngine';
 import {
   CastAssets,
   CharacterExpression,
@@ -74,6 +75,8 @@ export function App() {
 
   const [assets, setAssets] = useState<CastAssets>(() => loadStoredCastAssets());
   const [rejiOpen, setRejiOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [speakingRole, setSpeakingRole] = useState<SpeakerRole | null>(null);
 
   // Online multiplayer state
   const [mySide, setMySide] = useState<PlayerSide>('erman');
@@ -97,6 +100,7 @@ export function App() {
   const [htalksClub, setHtalksClub] = useState<Club | null>(null);
   const [buzzingSide, setBuzzingSide] = useState<PlayerSide | null>(null);
   const [guessInput, setGuessInput] = useState('');
+  const [spokenLine, setSpokenLine] = useState<string | null>(null);
   const [validating, setValidating] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [lastSubmittedGuess, setLastSubmittedGuess] = useState('');
@@ -125,8 +129,8 @@ export function App() {
   } | null>(null);
 
   const answerInputRef = useRef<HTMLInputElement | null>(null);
+  const settingsRef = useRef<HTMLDivElement | null>(null);
 
-  // Refs for fresh state inside online message callbacks
   const stateRef = useRef({
     settings,
     mySide,
@@ -152,7 +156,24 @@ export function App() {
     wdCommonPlayers,
   };
 
-  // Discover bundled photos, videos & voice clips on mount
+  // Close settings popover on outside click
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (settingsRef.current && !settingsRef.current.contains(e.target as Node)) {
+        setSettingsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  // Subscribe to active speaker state for live studio mic equalizer bars
+  useEffect(() => {
+    soundEngine.onSpeakerChange((role) => setSpeakingRole(role));
+    return () => soundEngine.onSpeakerChange(() => {});
+  }, []);
+
+  // Preload bundled assets
   useEffect(() => {
     [
       './assets/cast/erman-idle.png',
@@ -203,6 +224,7 @@ export function App() {
 
   useEffect(() => {
     soundEngine.enabled = settings.soundEnabled;
+    if (!settings.soundEnabled) soundEngine.stopSpeech();
   }, [settings.soundEnabled]);
 
   useEffect(() => {
@@ -236,11 +258,13 @@ export function App() {
   );
 
   const resetRoundVisuals = useCallback(() => {
+    soundEngine.stopSpeech();
     setErmanExpr('idle');
     setHtalksExpr('idle');
     setErmanBanner(null);
     setHtalksBanner(null);
     setFeedbackError(null);
+    setSpokenLine(null);
     setGuessInput('');
     setLastSubmittedGuess('');
     setBuzzingSide(null);
@@ -250,7 +274,6 @@ export function App() {
     setLoadingWdCommon(false);
   }, []);
 
-  // Kick off background Wikidata intersection query on clash
   useEffect(() => {
     if (
       (phase !== 'reveal-clash' && phase !== 'buzzer-answer') ||
@@ -275,29 +298,30 @@ export function App() {
     };
   }, [phase, ermanClub, htalksClub, settings.enableWikidataLive]);
 
-  const enterClashPhase = useCallback(
-    (clubE: Club, clubH: Club) => {
-      setErmanClub(clubE);
-      setHtalksClub(clubH);
-      setFeedbackError(null);
-      setGuessInput('');
-      setErmanExpr('thinking');
-      setHtalksExpr('thinking');
-      setErmanBanner(null);
-      setHtalksBanner(null);
-      setTimeLeft(stateRef.current.settings.timerSeconds);
-      roundStartRef.current = Date.now();
+  const enterClashPhase = useCallback((clubE: Club, clubH: Club) => {
+    setErmanClub(clubE);
+    setHtalksClub(clubH);
+    setFeedbackError(null);
+    setSpokenLine(null);
+    setGuessInput('');
+    setErmanExpr('thinking');
+    setHtalksExpr('thinking');
+    setErmanBanner(null);
+    setHtalksBanner(null);
+    setTimeLeft(stateRef.current.settings.timerSeconds);
+    roundStartRef.current = Date.now();
 
-      if (stateRef.current.settings.mode === 'solo-random') {
-        setBuzzingSide('erman');
-        setPhase('buzzer-answer');
-      } else {
-        setBuzzingSide(null);
-        setPhase('reveal-clash');
-      }
-    },
-    []
-  );
+    // Immediately voice both club names like the real Harman show!
+    soundEngine.speakClubReveal(clubE.name, clubH.name);
+
+    if (stateRef.current.settings.mode === 'solo-random') {
+      setBuzzingSide('erman');
+      setPhase('buzzer-answer');
+    } else {
+      setBuzzingSide(null);
+      setPhase('reveal-clash');
+    }
+  }, []);
 
   const applyRoundResultLocally = useCallback(
     (record: RoundRecord, nextErmanScore: number, nextHtalksScore: number) => {
@@ -305,6 +329,7 @@ export function App() {
       setHtalksClub(record.htalksClub);
       setErmanScore(nextErmanScore);
       setHtalksScore(nextHtalksScore);
+      setSpokenLine(null);
       setRoundsHistory((prev) => {
         if (prev.some((r) => r.roundNumber === record.roundNumber)) return prev;
         return [...prev, record];
@@ -415,7 +440,6 @@ export function App() {
     [resetRoundVisuals, usedPairKeys]
   );
 
-  // Host validates a guess (used both locally and when online guest submits!)
   const evaluateGuessAsAuthority = useCallback(
     async (side: PlayerSide, value: string) => {
       const s = stateRef.current;
@@ -424,14 +448,26 @@ export function App() {
       setValidating(true);
       setFeedbackError(null);
       setLastSubmittedGuess(value);
+      setSpokenLine(`"${value}!"`);
 
-      const res = await validatePlayerAnswer(
-        value,
-        s.ermanClub,
-        s.htalksClub,
-        s.wdCommonPlayers,
-        s.settings.enableWikidataLive
-      );
+      // Immediately announce the submitted player name fast & punchy!
+      if (s.settings.mode === 'online-2p') {
+        onlineRoom.send({ type: 'SPEAK_GUESS', side, text: value });
+      }
+      const speakPromise = soundEngine.speakQuick(side, value, { interrupt: true, rate: 1.24 });
+
+      const [res] = await Promise.all([
+        validatePlayerAnswer(
+          value,
+          s.ermanClub,
+          s.htalksClub,
+          s.wdCommonPlayers,
+          s.settings.enableWikidataLive
+        ),
+        // Short snappy beat (~380ms) so the spoken name lands cleanly before the laugh/shock bursts in!
+        new Promise((r) => window.setTimeout(r, 380)),
+      ]);
+      void speakPromise;
 
       setValidating(false);
 
@@ -443,6 +479,7 @@ export function App() {
       const reason = res.reason || 'Bu eşleşmede doğrulanamadı.';
       soundEngine.playWrong();
       setFeedbackError(reason);
+      setSpokenLine(null);
 
       if (side === 'erman') {
         setErmanExpr('shocked');
@@ -462,7 +499,7 @@ export function App() {
           setPhase('reveal-clash');
           setErmanExpr('thinking');
           setHtalksExpr('thinking');
-        }, 1150);
+        }, 1250);
       }
     },
     [finalizeRound]
@@ -479,7 +516,6 @@ export function App() {
       const s = stateRef.current;
 
       if (msg.type === 'GUEST_READY' && s.mySide === 'erman') {
-        // Host starts Round 1 immediately when HTalks connects!
         setErmanScore(0);
         setHtalksScore(0);
         setRoundsHistory([]);
@@ -502,13 +538,11 @@ export function App() {
       }
 
       if (msg.type === 'CLUB_PICK' && s.mySide === 'erman' && msg.side === 'htalks') {
-        // Host receives Guest's secret club
         setHtalksClub(msg.club);
         setOpponentLocked(true);
         setHtalksExpr('locked');
         soundEngine.playLock();
         if (s.ermanClub) {
-          // Both locked -> synchronize 3-2-1 immediately!
           onlineRoom.send({
             type: 'START_COUNTDOWN',
             ermanClub: s.ermanClub,
@@ -565,6 +599,12 @@ export function App() {
         return;
       }
 
+      if (msg.type === 'SPEAK_GUESS') {
+        setSpokenLine(`"${msg.text}!"`);
+        soundEngine.speakQuick(msg.side, msg.text, { interrupt: true, rate: 1.24 });
+        return;
+      }
+
       if (msg.type === 'GUESS_SUBMIT' && s.mySide === 'erman') {
         evaluateGuessAsAuthority(msg.side, msg.guess);
         return;
@@ -573,6 +613,7 @@ export function App() {
       if (msg.type === 'GUESS_WRONG') {
         soundEngine.playWrong();
         setFeedbackError(msg.reason);
+        setSpokenLine(null);
         if (msg.side === 'erman') {
           setErmanExpr('shocked');
           setErmanBanner(pickOne(MISS_STAMPS));
@@ -585,7 +626,7 @@ export function App() {
           setPhase('reveal-clash');
           setErmanExpr('thinking');
           setHtalksExpr('thinking');
-        }, 1150);
+        }, 1250);
         return;
       }
 
@@ -677,7 +718,6 @@ export function App() {
     startNewRound(1, settings.mode, []);
   };
 
-  // Online club selection
   const handleOnlineMyClubPick = (club: Club) => {
     soundEngine.playLock();
     if (mySide === 'erman') {
@@ -700,7 +740,6 @@ export function App() {
     }
   };
 
-  // Local same-device secret picks
   const handleErmanSecretPick = (club: Club) => {
     soundEngine.playLock();
     setErmanClub(club);
@@ -716,21 +755,16 @@ export function App() {
     setPhase('ready-countdown');
   };
 
-  // Live studio dual picks
   const handleLiveErmanPick = (club: Club) => {
     soundEngine.playLock();
     setErmanClub(club);
-    if (htalksClub) {
-      enterClashPhase(club, htalksClub);
-    }
+    if (htalksClub) enterClashPhase(club, htalksClub);
   };
 
   const handleLiveHtalksPick = (club: Club) => {
     soundEngine.playLock();
     setHtalksClub(club);
-    if (ermanClub) {
-      enterClashPhase(ermanClub, club);
-    }
+    if (ermanClub) enterClashPhase(ermanClub, club);
   };
 
   const handleCountdownDone = useCallback(() => {
@@ -747,7 +781,6 @@ export function App() {
   const handleBuzz = useCallback((side: PlayerSide) => {
     const s = stateRef.current;
     if (s.settings.mode === 'online-2p') {
-      // Only allow buzzing for your own side in online mode
       if (side !== s.mySide) return;
       if (s.mySide === 'erman') {
         soundEngine.playBuzzer('erman');
@@ -768,12 +801,9 @@ export function App() {
     setFeedbackError(null);
     setGuessInput('');
     setPhase('buzzer-answer');
-    window.setTimeout(() => {
-      answerInputRef.current?.focus();
-    }, 60);
+    window.setTimeout(() => answerInputRef.current?.focus(), 60);
   }, []);
 
-  // Round countdown timer (host authoritative in online mode)
   useEffect(() => {
     if (
       settings.timerSeconds === 0 ||
@@ -796,7 +826,6 @@ export function App() {
     return () => window.clearInterval(id);
   }, [phase, timeLeft, settings.timerSeconds, settings.mode, mySide, finalizeRound]);
 
-  // Keyboard shortcuts: A (Erman), L (HTalks), SPACE (your own side in online mode)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (rejiOpen || phase !== 'reveal-clash') return;
@@ -833,6 +862,8 @@ export function App() {
     if (settings.mode === 'online-2p' && mySide === 'htalks') {
       setValidating(true);
       setLastSubmittedGuess(value);
+      setSpokenLine(`"${value}!"`);
+      soundEngine.speakQuick('htalks', value, { interrupt: true, rate: 1.24 });
       onlineRoom.send({ type: 'GUESS_SUBMIT', side: 'htalks', guess: value });
       window.setTimeout(() => setValidating(false), 3500);
       return;
@@ -892,6 +923,8 @@ export function App() {
     phase === 'round-result' ||
     phase === 'match-over';
 
+  const isInMatch = phase !== 'lobby';
+
   const modeLabel =
     settings.mode === 'online-2p'
       ? 'ONLİNE KAPIŞMA'
@@ -902,10 +935,11 @@ export function App() {
       : 'HIZLI HARMAN TURU';
 
   const mantraSubtitle = useMemo(() => {
+    if (spokenLine) return spokenLine;
     if (phase === 'lobby') return '3... 2... 1! İki takım, tek ortak futbolcu.';
     if (phase === 'online-waiting') {
       return mySide === 'erman'
-        ? `Oda ${roomCode || '...'} açık — linki HTalks'a at!`
+        ? `Oda ${roomCode || '...'} açık — linki arkadaşına at!`
         : `Oda ${roomCode} bağlanıyor...`;
     }
     if (phase === 'online-pick') {
@@ -913,25 +947,25 @@ export function App() {
         return ermanClub
           ? 'Kilitledin! HTalks bekleniyor...'
           : opponentLocked
-          ? 'HTalks kilitledi! Sıra sende, takımını seç!'
+          ? 'HTalks kilitledi! Takımını seç!'
           : 'İkiniz de kulübünüzü gizlice seçin...';
       }
       return htalksClub
         ? 'Kilitledin! Erman bekleniyor...'
         : opponentLocked
-        ? 'Erman kilitledi! Sıra sende, takımını seç!'
+        ? 'Erman kilitledi! Takımını seç!'
         : 'İkiniz de kulübünüzü gizlice seçin...';
     }
     if (phase === 'pick-erman') return 'Erman Yaşar kulübünü seçiyor...';
     if (phase === 'pick-htalks') return 'Erman kilitledi. Şimdi HTalks seçiyor...';
-    if (phase === 'ready-countdown') return 'İki takım da hazır! 3-2-1 başlıyor.';
-    if (phase === 'live-pick-clubs') return 'Söylediğiniz iki takımı alttaki kutulara girin!';
+    if (phase === 'ready-countdown') return 'İki takım da kilitli! 3-2-1 başlıyor.';
+    if (phase === 'live-pick-clubs') return 'Söylediğiniz iki takımı alttan seçin!';
     if (phase === 'reveal-clash' && ermanClub && htalksClub) {
       return `${ermanClub.name} × ${htalksClub.name}`;
     }
     if (phase === 'buzzer-answer') {
       if (feedbackError) return feedbackError;
-      return buzzingSide === 'erman' ? 'Erman Yaşar cevaplıyor...' : 'HTalks cevaplıyor...';
+      return buzzingSide === 'erman' ? 'Erman Yaşar söylüyor...' : 'HTalks söylüyor...';
     }
     if (phase === 'round-result' && roundOutcome) {
       if (roundOutcome.winner === 'draw') return 'Ortak oyuncu çıkmadı, pas!';
@@ -939,6 +973,7 @@ export function App() {
     }
     return '';
   }, [
+    spokenLine,
     phase,
     mySide,
     roomCode,
@@ -962,38 +997,106 @@ export function App() {
 
   return (
     <div className="harman-app">
-      {/* Compact Broadcast Header */}
+      {/* Ultra-Slim Clean Studio Top Bar */}
       <header className="studio-topbar">
         <div className="topbar-left">
-          <div className="harman-brand">
-            <span className="brand-main">HARMAN</span>
-            <span className="brand-321">3-2-1</span>
-          </div>
-          {phase !== 'lobby' && (
-            <div className="round-pill">
-              TUR <strong>{currentRound}</strong> / {settings.totalRounds}
+          {!isInMatch ? (
+            <div className="live-indicator-pill">
+              <span className="live-dot" />
+              <span>HARMAN STÜDYO • {settings.totalRounds} TUR • {settings.timerSeconds === 0 ? 'SINIRSIZ' : `${settings.timerSeconds} SN`}</span>
             </div>
-          )}
-          {settings.mode === 'online-2p' && roomCode && phase !== 'lobby' && (
-            <div className={`online-status-pill state-${connState}`}>
-              <Wifi size={13} />
-              <span>ODA {roomCode}</span>
-            </div>
-          )}
-          {(phase === 'reveal-clash' || phase === 'buzzer-answer') && (
-            <div className={`timer-pill ${settings.timerSeconds > 0 && timeLeft <= 7 ? 'danger' : ''}`}>
-              <Clock size={14} />
-              <strong>{settings.timerSeconds === 0 ? 'SINIRSIZ' : `${timeLeft} sn`}</strong>
-            </div>
+          ) : (
+            <>
+              <div className="round-pill">
+                TUR <strong>{currentRound}</strong> / {settings.totalRounds}
+              </div>
+              {settings.mode === 'online-2p' && roomCode && (
+                <div className={`online-status-pill state-${connState}`}>
+                  <Wifi size={12} />
+                  <span>ODA {roomCode}</span>
+                </div>
+              )}
+              {(phase === 'reveal-clash' || phase === 'buzzer-answer') && (
+                <div className={`timer-pill ${settings.timerSeconds > 0 && timeLeft <= 7 ? 'danger' : ''}`}>
+                  <Clock size={13} />
+                  <strong>{settings.timerSeconds === 0 ? 'SINIRSIZ' : `${timeLeft} sn`}</strong>
+                </div>
+              )}
+            </>
           )}
         </div>
 
         <div className="topbar-right">
+          {/* Compact Settings Popover */}
+          <div className="settings-anchor" ref={settingsRef}>
+            <button
+              type="button"
+              className={`btn-nav-subtle ${settingsOpen ? 'is-open' : ''}`}
+              onClick={() => setSettingsOpen((o) => !o)}
+              title="Maç Ayarları (Tur, Süre, Dünya Arşivi)"
+            >
+              <Settings size={15} />
+              <span>Ayarlar</span>
+            </button>
+
+            {settingsOpen && (
+              <div className="settings-popover">
+                <div className="pop-row">
+                  <span className="setting-label">TUR SAYISI</span>
+                  <div className="chip-row">
+                    {[3, 5, 7].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        className={`chip-btn ${settings.totalRounds === n ? 'active' : ''}`}
+                        onClick={() => setSettings((s) => ({ ...s, totalRounds: n }))}
+                      >
+                        {n} Tur
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="pop-row">
+                  <span className="setting-label">TUR SÜRESİ</span>
+                  <div className="chip-row">
+                    {[
+                      { val: 20, label: '20 sn' },
+                      { val: 30, label: '30 sn' },
+                      { val: 0, label: 'Sınırsız' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.val}
+                        type="button"
+                        className={`chip-btn ${settings.timerSeconds === opt.val ? 'active' : ''}`}
+                        onClick={() => setSettings((s) => ({ ...s, timerSeconds: opt.val }))}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="pop-wd-check">
+                  <input
+                    type="checkbox"
+                    checked={settings.enableWikidataLive}
+                    onChange={(e) =>
+                      setSettings((s) => ({ ...s, enableWikidataLive: e.target.checked }))
+                    }
+                  />
+                  <Globe size={14} />
+                  <span>Sınırsız Dünya Arşivi (Wikidata)</span>
+                </label>
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
-            className="btn-reji"
+            className="btn-nav-subtle"
             onClick={() => setRejiOpen(true)}
-            title="Erman Yaşar ve HTalks görsel / ses ayarları"
+            title="Görsel ve ses dosyalarını özelleştir"
           >
             <Film size={15} />
             <span>Reji</span>
@@ -1007,13 +1110,13 @@ export function App() {
             }
             title={settings.soundEnabled ? 'Sesi Kapat' : 'Sesi Aç'}
           >
-            {settings.soundEnabled ? <Volume2 size={17} /> : <VolumeX size={17} />}
+            {settings.soundEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
           </button>
 
-          {phase !== 'lobby' && (
+          {isInMatch && (
             <button
               type="button"
-              className="btn-ghost-sm"
+              className="btn-nav-subtle"
               onClick={() => {
                 onlineRoom.disconnect();
                 setRoomCode('');
@@ -1021,19 +1124,21 @@ export function App() {
                 setPhase('lobby');
               }}
             >
-              <RotateCcw size={14} /> Lobi
+              <RotateCcw size={14} />
+              <span>Lobi</span>
             </button>
           )}
         </div>
       </header>
 
-      {/* MAIN HARMAN 118 16:9 STAGE + CLEAN UNDER-FRAME CONSOLE */}
+      {/* MAIN SINGLE-VIEWPORT STAGE (No box-in-box!) */}
       <main className="harman-main-shell">
         <section className="mantra-video-stage" aria-label="Harman 3-2-1 Stüdyo Kadrajı">
           <div className="mantra-split-grid">
             <StudioCharacterFrame
               side="erman"
               score={ermanScore}
+              showScore={isInMatch}
               expression={ermanExpr}
               assets={assets}
               revealedClub={clubsRevealed ? ermanClub : null}
@@ -1049,6 +1154,7 @@ export function App() {
                 (phase === 'online-pick' && mySide === 'erman' && !ermanClub) ||
                 buzzingSide === 'erman'
               }
+              isSpeaking={speakingRole === 'erman'}
               canBuzz={
                 phase === 'reveal-clash' &&
                 (settings.mode !== 'online-2p' || mySide === 'erman')
@@ -1056,13 +1162,14 @@ export function App() {
               soundEnabled={settings.soundEnabled}
               muteReactionAudio={htalksExpr === 'celebrate'}
               reactionBanner={ermanBanner}
-              badgeTag={settings.mode === 'online-2p' && mySide === 'erman' ? 'SEN' : null}
+              badgeTag={isInMatch && settings.mode === 'online-2p' && mySide === 'erman' ? 'SEN' : null}
               onBuzz={() => handleBuzz('erman')}
             />
 
             <StudioCharacterFrame
               side="htalks"
               score={htalksScore}
+              showScore={isInMatch}
               expression={htalksExpr}
               assets={assets}
               revealedClub={clubsRevealed ? htalksClub : null}
@@ -1077,19 +1184,22 @@ export function App() {
                 (phase === 'online-pick' && mySide === 'htalks' && !htalksClub) ||
                 buzzingSide === 'htalks'
               }
+              isSpeaking={speakingRole === 'htalks'}
               canBuzz={
                 phase === 'reveal-clash' &&
                 (settings.mode !== 'online-2p' || mySide === 'htalks')
               }
               soundEnabled={settings.soundEnabled}
-              muteReactionAudio={ermanExpr === 'celebrate' || (ermanExpr === 'shocked' && htalksExpr === 'shocked')}
+              muteReactionAudio={
+                ermanExpr === 'celebrate' ||
+                (ermanExpr === 'shocked' && htalksExpr === 'shocked')
+              }
               reactionBanner={htalksBanner}
-              badgeTag={settings.mode === 'online-2p' && mySide === 'htalks' ? 'SEN' : null}
+              badgeTag={isInMatch && settings.mode === 'online-2p' && mySide === 'htalks' ? 'SEN' : null}
               onBuzz={() => handleBuzz('htalks')}
             />
           </div>
 
-          {/* Iconic Mantra Bold Yellow Subtitle Spanning the Split Gap */}
           {mantraSubtitle && (
             <div className="mantra-subtitle-bar" key={mantraSubtitle}>
               <span>{mantraSubtitle}</span>
@@ -1097,7 +1207,7 @@ export function App() {
           )}
         </section>
 
-        {/* SLEEK UNDER-FRAME DUAL CLUB SEARCH ROW (Directly below Erman & HTalks!) */}
+        {/* SLEEK UNDER-FRAME DUAL CLUB SEARCH ROW */}
         {showDualInputRow && (
           <section className="dual-club-input-row">
             <InlineClubInput
@@ -1151,7 +1261,9 @@ export function App() {
                 phase === 'pick-htalks' ||
                 (phase === 'online-pick' && mySide === 'htalks')
               }
-              excludedClubId={phase === 'pick-htalks' || phase === 'live-pick-clubs' ? ermanClub?.id : undefined}
+              excludedClubId={
+                phase === 'pick-htalks' || phase === 'live-pick-clubs' ? ermanClub?.id : undefined
+              }
               lockedClub={
                 phase === 'online-pick' && mySide === 'erman'
                   ? opponentLocked
@@ -1180,153 +1292,93 @@ export function App() {
           </section>
         )}
 
-        {/* COMPACT ACTION CONSOLE */}
+        {/* MINIMALIST SINGLE-STRIP BOTTOM CONSOLE */}
         <section className="console-dock">
           {phase === 'lobby' && (
-            <div className="lobby-card">
-              {/* Mode Tabs */}
-              <div className="mode-pill-tabs">
+            <div className="lobby-minimal-dock">
+              <div className="segmented-tabs">
                 <button
                   type="button"
-                  className={`mode-tab ${settings.mode === 'online-2p' ? 'active' : ''}`}
+                  className={`seg-tab ${settings.mode === 'online-2p' ? 'active' : ''}`}
                   onClick={() => setSettings((s) => ({ ...s, mode: 'online-2p' }))}
                 >
-                  <Wifi size={15} /> Online Kapışma (Linkle 2 Kişi)
+                  <Wifi size={14} /> Online
                 </button>
                 <button
                   type="button"
-                  className={`mode-tab ${settings.mode === 'secret-2p' ? 'active' : ''}`}
+                  className={`seg-tab ${settings.mode === 'secret-2p' ? 'active' : ''}`}
                   onClick={() => setSettings((s) => ({ ...s, mode: 'secret-2p' }))}
                 >
-                  <Users size={15} /> Aynı Cihaz (Gizli)
+                  <Users size={14} /> Aynı Cihaz
                 </button>
                 <button
                   type="button"
-                  className={`mode-tab ${settings.mode === 'live-studio' ? 'active' : ''}`}
+                  className={`seg-tab ${settings.mode === 'live-studio' ? 'active' : ''}`}
                   onClick={() => setSettings((s) => ({ ...s, mode: 'live-studio' }))}
                 >
-                  <Mic size={15} /> Canlı Stüdyo (Sesli)
+                  <Mic size={14} /> Canlı Stüdyo
                 </button>
                 <button
                   type="button"
-                  className={`mode-tab ${settings.mode === 'solo-random' ? 'active' : ''}`}
+                  className={`seg-tab ${settings.mode === 'solo-random' ? 'active' : ''}`}
                   onClick={() => setSettings((s) => ({ ...s, mode: 'solo-random' }))}
                 >
-                  <Sparkles size={15} /> Tek Kişilik
+                  <Sparkles size={14} /> Solo
                 </button>
               </div>
 
-              {/* Action Row based on selected mode */}
               {settings.mode === 'online-2p' ? (
-                <div className="online-lobby-grid">
-                  <div className="online-create-box">
-                    <strong>Yeni Oda Kur (Erman Yaşar Ol)</strong>
-                    <span>Linki arkadaşına at — ikiniz de kendi ekranınızdan gizlice takım seçin!</span>
-                    <button type="button" className="btn-hero" onClick={handleCreateOnlineRoom}>
-                      <Link2 size={19} /> ODA KUR & LİNK AL
-                    </button>
-                  </div>
+                <div className="online-single-strip">
+                  <button
+                    type="button"
+                    className="btn-hero strip-create-btn"
+                    onClick={handleCreateOnlineRoom}
+                  >
+                    <Link2 size={18} /> ODA KUR & LİNK AL
+                  </button>
 
-                  <form className="online-join-box" onSubmit={handleJoinOnlineRoom}>
-                    <strong>Odaya Katıl (HTalks Ol)</strong>
-                    <span>Arkadaşının gönderdiği 4 haneli kodu gir:</span>
-                    <div className="join-input-row">
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        maxLength={4}
-                        value={joinCodeInput}
-                        onChange={(e) => setJoinCodeInput(e.target.value.replace(/\D/g, ''))}
-                        placeholder="Örn: 4829"
-                      />
-                      <button
-                        type="submit"
-                        className="btn-primary"
-                        disabled={joinCodeInput.length < 4}
-                      >
-                        Katıl
-                      </button>
-                    </div>
+                  <span className="strip-divider">veya</span>
+
+                  <form className="strip-join-form" onSubmit={handleJoinOnlineRoom}>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      value={joinCodeInput}
+                      onChange={(e) => setJoinCodeInput(e.target.value.replace(/\D/g, ''))}
+                      placeholder="4829"
+                      aria-label="4 haneli oda kodu"
+                    />
+                    <button
+                      type="submit"
+                      className="btn-join-clean"
+                      disabled={joinCodeInput.length < 4}
+                    >
+                      Odaya Katıl
+                    </button>
                   </form>
                 </div>
               ) : (
-                <div className="lobby-top-row">
-                  <div>
-                    <h2 className="lobby-title-sm">
-                      {settings.mode === 'secret-2p'
-                        ? 'Aynı Cihazda 2 Kişilik Kapışma'
-                        : settings.mode === 'live-studio'
-                        ? 'Yan Yana Sesli 3-2-1 Stüdyo'
-                        : 'Tek Kişilik Hızlı Harman Turu'}
-                    </h2>
-                    <p className="lobby-desc">
-                      {settings.mode === 'secret-2p'
-                        ? 'Sol kutudan Erman, sağ kutudan HTalks gizlice takımını seçer — 3-2-1 bitince armalar patlar!'
-                        : settings.mode === 'live-studio'
-                        ? 'Önce 3-2-1 sayılır, ağızdan söylediğiniz iki takımı alttaki kutulara girip kapışırsınız.'
-                        : 'Erman ve HTalks rastgele iki kulüp açar, ortak futbolcuyu süre dolmadan sen bulursun.'}
-                    </p>
-                  </div>
+                <div className="local-single-strip">
+                  <p className="strip-hint">
+                    {settings.mode === 'secret-2p'
+                      ? 'Sol kutudan Erman, sağ kutudan HTalks gizlice takım seçer — 3-2-1 bitince armalar patlar!'
+                      : settings.mode === 'live-studio'
+                      ? 'Önce 3-2-1 sayılır, yan yana sesli söylediğiniz kulüpleri girip ortak futbolcuda kapışırsınız.'
+                      : 'Erman ve HTalks rastgele iki kulüp söyler, ortak futbolcuyu süre dolmadan sen bulursun.'}
+                  </p>
                   <button
                     type="button"
-                    className="btn-hero lobby-start-btn"
+                    className="btn-hero strip-create-btn"
                     onClick={startLocalMatch}
                   >
-                    <Play size={19} fill="currentColor" /> YAYINI BAŞLAT
+                    <Play size={18} fill="currentColor" /> YAYINI BAŞLAT
                   </button>
                 </div>
               )}
-
-              {/* Compact Bottom Settings Strip */}
-              <div className="lobby-compact-bar">
-                <div className="chip-row">
-                  <span className="setting-label">TUR:</span>
-                  {[3, 5, 7].map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      className={`chip-btn ${settings.totalRounds === n ? 'active' : ''}`}
-                      onClick={() => setSettings((s) => ({ ...s, totalRounds: n }))}
-                    >
-                      {n}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="chip-row">
-                  <span className="setting-label">SÜRE:</span>
-                  {[
-                    { val: 20, label: '20sn' },
-                    { val: 30, label: '30sn' },
-                    { val: 0, label: 'Sınırsız' },
-                  ].map((opt) => (
-                    <button
-                      key={opt.val}
-                      type="button"
-                      className={`chip-btn ${settings.timerSeconds === opt.val ? 'active' : ''}`}
-                      onClick={() => setSettings((s) => ({ ...s, timerSeconds: opt.val }))}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-
-                <label className="inline-wd-check">
-                  <input
-                    type="checkbox"
-                    checked={settings.enableWikidataLive}
-                    onChange={(e) =>
-                      setSettings((s) => ({ ...s, enableWikidataLive: e.target.checked }))
-                    }
-                  />
-                  <Globe size={14} />
-                  <span>Sınırsız Dünya Arşivi (Wikidata)</span>
-                </label>
-              </div>
             </div>
           )}
 
-          {/* ONLINE WAITING ROOM */}
           {phase === 'online-waiting' && (
             <div className="online-wait-card">
               {mySide === 'erman' ? (
@@ -1339,8 +1391,7 @@ export function App() {
                       ODA KODU: <span className="room-code-big">{roomCode || '....'}</span>
                     </h2>
                     <p>
-                      Davet linkini arkadaşına (WhatsApp / X DM) at — linke tıkladığı an oyun iki
-                      ekranda aynı anda başlar!
+                      Linki arkadaşına at — tıkladığı an iki ekranda birden 1. Tur başlar!
                     </p>
                   </div>
                   <div className="wait-actions">
@@ -1350,8 +1401,8 @@ export function App() {
                       onClick={handleCopyInviteLink}
                       disabled={!roomCode}
                     >
-                      {copiedInvite ? <Check size={19} /> : <Copy size={19} />}
-                      {copiedInvite ? 'LİNK KOPYALANDI!' : 'DAVET LİNKİNİ KOPYALA'}
+                      {copiedInvite ? <Check size={18} /> : <Copy size={18} />}
+                      {copiedInvite ? 'KOPYALANDI!' : 'DAVET LİNKİNİ KOPYALA'}
                     </button>
                   </div>
                 </>
@@ -1367,7 +1418,6 @@ export function App() {
             </div>
           )}
 
-          {/* READY FOR 3-2-1 */}
           {phase === 'ready-countdown' && (
             <div className="ready-card">
               <div className="ready-text">
@@ -1379,7 +1429,7 @@ export function App() {
                 <p>
                   {settings.mode === 'live-studio'
                     ? '"SÖYLE!" dediğinde ikiniz de takımlarınızı aynı anda sesli söyleyin.'
-                    : 'Geri sayım bitince armalar kadrajlara patlayacak — ilk bulan kendi kadrajına veya [A] / [L] tuşuna bassın!'}
+                    : 'Geri sayım bitince armalar kadrajlara patlayacak — ilk bulan kadrajına veya [A] / [L] tuşuna bassın!'}
                 </p>
               </div>
               <button
@@ -1387,12 +1437,11 @@ export function App() {
                 className="btn-hero pulse-hero"
                 onClick={() => setPhase('countdown')}
               >
-                <Flame size={21} /> 3 — 2 — 1 BAŞLAT!
+                <Flame size={20} /> 3 — 2 — 1 BAŞLAT!
               </button>
             </div>
           )}
 
-          {/* CLASH & BUZZER ANSWER */}
           {(phase === 'reveal-clash' || phase === 'buzzer-answer') && ermanClub && htalksClub && (
             <div className="clash-console">
               <div className="clash-status-bar">
@@ -1413,8 +1462,8 @@ export function App() {
                       <Sparkles size={13} />
                       <span>
                         {allCommonPlayers.length > 0
-                          ? `En az ${allCommonPlayers.length} ortak oyuncu bulundu`
-                          : 'Canlı doğrulama hazır (Sınır yok)'}
+                          ? `En az ${allCommonPlayers.length} ortak oyuncu`
+                          : 'Canlı doğrulama hazır'}
                       </span>
                     </>
                   )}
@@ -1431,7 +1480,7 @@ export function App() {
                       </>
                     ) : (
                       <>
-                        İlk bulan <strong>yukarıdaki kendi kadrajına tıklasın</strong> ya da{' '}
+                        İlk bulan <strong>kendi kadrajına tıklasın</strong> ya da{' '}
                         <kbd className="key-inline">A</kbd> (Erman) /{' '}
                         <kbd className="key-inline">L</kbd> (HTalks) bassın!
                       </>
@@ -1442,11 +1491,7 @@ export function App() {
                       <span>❌ {feedbackError}</span>
                     </div>
                   )}
-                  <button
-                    type="button"
-                    className="btn-ghost-sm"
-                    onClick={handlePassRound}
-                  >
+                  <button type="button" className="btn-ghost-sm" onClick={handlePassRound}>
                     <HelpCircle size={15} /> Kimse Bulamadı — Pas Geç & Cevapları Gör
                   </button>
                 </div>
@@ -1457,8 +1502,8 @@ export function App() {
                       {settings.mode === 'solo-random'
                         ? '⚡ ORTAK FUTBOLCUYU YAZ'
                         : buzzingSide === 'erman'
-                        ? '🟡 ERMAN YAŞAR CEVAPLIYOR!'
-                        : '🔴 HTALKS CEVAPLIYOR!'}
+                        ? '🟡 ERMAN YAŞAR SÖYLÜYOR!'
+                        : '🔴 HTALKS SÖYLÜYOR!'}
                     </span>
                     {settings.mode !== 'solo-random' && (
                       <button
@@ -1483,7 +1528,7 @@ export function App() {
                       type="text"
                       value={guessInput}
                       onChange={(e) => setGuessInput(e.target.value)}
-                      placeholder="Futbolcu adı yaz (ör. Sneijder, Drogba, Demba Ba...)"
+                      placeholder="Futbolcu adı yaz ve Enter'a bas (anında sesli söyler!)"
                       autoFocus
                       disabled={validating}
                     />
@@ -1494,11 +1539,11 @@ export function App() {
                     >
                       {validating ? (
                         <>
-                          <Loader2 size={16} className="spin-icon" /> Kontrol...
+                          <Loader2 size={16} className="spin-icon" /> Söylüyor...
                         </>
                       ) : (
                         <>
-                          <CheckCircle2 size={16} /> Gönder
+                          <CheckCircle2 size={16} /> Söyle!
                         </>
                       )}
                     </button>
@@ -1541,34 +1586,29 @@ export function App() {
                     >
                       <ShieldCheck size={14} /> 3. Kişi (Hakem) Onayla
                     </button>
-                    <button
-                      type="button"
-                      className="btn-ghost-sm"
-                      onClick={handlePassRound}
-                    >
+                    <button type="button" className="btn-ghost-sm" onClick={handlePassRound}>
                       <SkipForward size={14} /> Pas / Cevapları Gör
                     </button>
                   </div>
                 </div>
               ) : (
                 <div className="opponent-answering-box">
-                  <Loader2 size={18} className="spin-icon" />
+                  <Loader2 size={17} className="spin-icon" />
                   <span>
                     <strong>{buzzingSide === 'erman' ? 'Erman Yaşar' : 'HTalks'}</strong> buzzer'a
-                    bastı ve ortak futbolcuyu yazıyor...
+                    bastı ve ortak futbolcuyu söylüyor...
                   </span>
                 </div>
               )}
             </div>
           )}
 
-          {/* ROUND RESULT */}
           {phase === 'round-result' && roundOutcome && ermanClub && htalksClub && (
             <div className={`result-card outcome-${roundOutcome.winner}`}>
               <div className="result-top-flex">
                 <div className="result-left-meta">
                   <div className="result-badge">
-                    <Award size={16} />
+                    <Award size={15} />
                     {roundOutcome.winner === 'erman'
                       ? "PUAN ERMAN YAŞAR'A!"
                       : roundOutcome.winner === 'htalks'
@@ -1618,11 +1658,11 @@ export function App() {
                   >
                     {currentRound >= settings.totalRounds ? (
                       <>
-                        <Flame size={19} /> SKOR KARTINI AÇ
+                        <Flame size={18} /> SKOR KARTINI AÇ
                       </>
                     ) : (
                       <>
-                        <Play size={19} fill="currentColor" /> SONRAKİ TUR ({currentRound + 1}/
+                        <Play size={18} fill="currentColor" /> SONRAKİ TUR ({currentRound + 1}/
                         {settings.totalRounds})
                       </>
                     )}
@@ -1636,7 +1676,7 @@ export function App() {
                 </div>
                 {allCommonPlayers.length > 0 ? (
                   <div className="common-chips">
-                    {allCommonPlayers.slice(0, 16).map((p) => (
+                    {allCommonPlayers.slice(0, 14).map((p) => (
                       <span
                         key={p.id}
                         className={`common-chip ${
@@ -1646,15 +1686,15 @@ export function App() {
                         {p.name}
                       </span>
                     ))}
-                    {allCommonPlayers.length > 16 && (
+                    {allCommonPlayers.length > 14 && (
                       <span className="common-chip more-chip">
-                        +{allCommonPlayers.length - 16} futbolcu daha
+                        +{allCommonPlayers.length - 14} futbolcu daha
                       </span>
                     )}
                   </div>
                 ) : (
                   <p className="no-common-note">
-                    Yerel ve Wikidata arşivinde bu iki kulüp için kayıtlı ortak oyuncu bulunamadı — temiz pas!
+                    Yerel ve Wikidata arşivinde kayıtlı ortak oyuncu bulunamadı — temiz pas!
                   </p>
                 )}
               </div>
@@ -1663,7 +1703,6 @@ export function App() {
         </section>
       </main>
 
-      {/* 3-2-1 Full-Screen Harman Edit Overlay */}
       <CountdownOverlay
         visible={phase === 'countdown'}
         modeLabel={modeLabel}
@@ -1671,7 +1710,6 @@ export function App() {
         onComplete={handleCountdownDone}
       />
 
-      {/* Reji Media & Framing Modal */}
       <RejiModal
         open={rejiOpen}
         assets={assets}
@@ -1679,7 +1717,6 @@ export function App() {
         onClose={() => setRejiOpen(false)}
       />
 
-      {/* Match Over & Twitter Share Card Modal */}
       <MatchSummaryModal
         open={phase === 'match-over'}
         ermanScore={ermanScore}

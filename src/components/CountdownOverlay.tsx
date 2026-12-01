@@ -24,26 +24,33 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
     const usedCustomAudio = soundEngine.playCustomCountdownIfAvailable();
     if (!usedCustomAudio) {
       soundEngine.playBeat(3);
+      soundEngine.speakQuick('referee', 'Üç!', { interrupt: true, rate: 1.25 });
     }
 
     const t1 = window.setTimeout(() => {
       setStep(2);
-      if (!usedCustomAudio) soundEngine.playBeat(2);
-    }, 820);
+      if (!usedCustomAudio) {
+        soundEngine.playBeat(2);
+        soundEngine.speakQuick('referee', 'İki!', { interrupt: true, rate: 1.25 });
+      }
+    }, 760);
 
     const t2 = window.setTimeout(() => {
       setStep(1);
-      if (!usedCustomAudio) soundEngine.playBeat(1);
-    }, 1640);
+      if (!usedCustomAudio) {
+        soundEngine.playBeat(1);
+        soundEngine.speakQuick('referee', 'Bir!', { interrupt: true, rate: 1.28 });
+      }
+    }, 1520);
 
     const t3 = window.setTimeout(() => {
       setStep(0);
       soundEngine.playSlamReveal();
-    }, 2460);
+    }, 2280);
 
     const t4 = window.setTimeout(() => {
       onComplete();
-    }, 3050);
+    }, 2760);
 
     return () => {
       window.clearTimeout(t1);
